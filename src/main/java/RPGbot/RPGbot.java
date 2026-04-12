@@ -48,17 +48,15 @@ import org.telegram.telegrambots.meta.api.objects.forum.ForumTopic;
 import org.telegram.telegrambots.meta.api.objects.message.MaybeInaccessibleMessage;
 import org.telegram.telegrambots.meta.api.objects.message.Message;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.InlineKeyboardMarkup;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardMarkup;
+import org.telegram.telegrambots.meta.api.objects.replykeyboard.ReplyKeyboardRemove;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardButton;
 import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.InlineKeyboardRow;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardButton;
-import org.telegram.telegrambots.meta.api.objects.replykeyboard.buttons.KeyboardRow;
 import org.telegram.telegrambots.meta.exceptions.TelegramApiException;
 import org.telegram.telegrambots.meta.generics.TelegramClient;
 
 public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
     private static final String OPENROUTER_API_KEY = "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";
-    private static final String MODEL = "openrouter/free";
+    private static final String MODEL = "nvidia/nemotron-3-super-120b-a12b:free,arcee-ai/trinity-large-preview:free";
     private static final String BOT_TOKEN = "8683264536:AAEFZ7M2uI2-S4RrnXc_kXYTtN__mD93uFA";
     private static final String SYSTEM_PROMPT = "Ты — мастер интерактивной RPG-истории. Ты ведёшь историю про самого игрока — используй обращение 'ты' и 'твой'. Игрок является главным героем всех событий. Каждый ответ продолжает историю на основе действий игрока. Описывай мир, персонажей и события живо и атмосферно. Никогда не предлагай варианты действий — просто продолжай историю. Строго следуй лору: все персонажи, локации и предметы из раздела 'Известный лор' должны использоваться именно так, как они описаны. Отвечай на том же языке, на котором пишет игрок.\n\nВАЖНО: Формат ASK_LORE используй ТОЛЬКО если игрок явно называет конкретное имя собственное персонажа или локации (например 'Арагорн', 'Мордор'), о котором нет информации в лоре. НЕ используй ASK_LORE для обычных действий, коротких фраз, восклицаний или неясных сообщений — в таких случаях просто продолжай историю. Формат: ASK_LORE:<название>. Больше ничего не пиши в этом случае.";
     private static final OkHttpClient httpClient;
@@ -70,6 +68,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
     private final Map<String, Boolean> pendingAddLore;
     private final Map<String, String> summaryCache;
     private final Map<String, Integer> summaryCacheSize;
+    private final java.util.Set<String> mainChats; // чаты где был /start — только команды
 
     public RPGbot() {
         this.telegramClient = new OkHttpTelegramClient(httpClient, "8683264536:AAEFZ7M2uI2-S4RrnXc_kXYTtN__mD93uFA");
@@ -80,6 +79,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
         this.pendingAddLore = new ConcurrentHashMap();
         this.summaryCache = new ConcurrentHashMap();
         this.summaryCacheSize = new ConcurrentHashMap();
+        this.mainChats = java.util.Collections.newSetFromMap(new ConcurrentHashMap<>());
     }
 
     private String sKey(long userId, Integer threadId) {
@@ -108,15 +108,24 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                     String text = message.getText().trim();
                     if (isGroup) {
                         boolean mentioned = message.getEntities() != null && message.getEntities().stream().anyMatch((e) -> "mention".equals(e.getType()));
-                        if (!mentioned) {
+                        boolean isKeyboardBtn = text.equals("⚔️ Случайная история") || text.equals("✏️ Своя идея")
+                                || text.equals("\ud83d\udcd6 Команды") || text.equals("\ud83d\udcda Лор")
+                                || text.equals("\ud83d\udcdd Пояснить") || text.equals("\ud83d\udd04 Сброс")
+                                || text.equals("\ud83d\udcdd Экспорт .txt") || text.equals("\ud83d\udcdd Экспорт .docx");
+                        if (!mentioned && !isKeyboardBtn) {
                             return;
                         }
+                    }
+                    // В главном чате (/start без топика) — только команды
+                    boolean isMainChat = mainChats.contains(chatId) && threadId == null;
+                    if (isMainChat && !text.startsWith("/")) {
+                        return;
                     }
 
                     if (text.contains("@")) {
                         String cleaned = text.replaceAll("@\\S+", "").trim();
                         if (cleaned.isEmpty() || cleaned.isBlank()) {
-                            this.sendMsg(chatId, "⚔️ *Добро пожаловать в RPG-бот!*\n\nЗдесь ты — главный герой интерактивной истории.\nПиши свои действия, и история будет развиваться.", this.mainKb(), threadId);
+                            this.sendWelcome(chatId, threadId);
                             return;
                         }
 
@@ -124,24 +133,24 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                     }
 
                     if (text.isBlank()) {
-                        this.sendMsg(chatId, "⚔️ *Добро пожаловать в RPG-бот!*\n\nЗдесь ты — главный герой интерактивной истории.\nПиши свои действия, и история будет развиваться.", this.mainKb(), threadId);
-                    } else if (text.equals("⚔️ Случайная история")) {
+                        this.sendWelcome(chatId, threadId);
+                    } else if (text.equals("⚔️ Случайная история") || text.equalsIgnoreCase("Случайная история")) {
                         this.handleNewTopic(userId, chatId, threadId, "random");
-                    } else if (text.equals("✏️ Своя идея")) {
+                    } else if (text.equals("✏️ Своя идея") || text.equalsIgnoreCase("Своя идея")) {
                         this.handleNewTopic(userId, chatId, threadId, "custom");
-                    } else if (text.equals("\ud83d\udcd6 Команды")) {
-                        this.sendMsg(chatId, this.helpText(), this.mainKb(), threadId);
-                    } else if (text.equals("\ud83d\udcda Лор")) {
+                    } else if (text.equals("\ud83d\udcd6 Команды") || text.equalsIgnoreCase("Команды")) {
+                        this.sendMsg(chatId, this.helpText(), (InlineKeyboardMarkup) null, threadId);
+                    } else if (text.equals("\ud83d\udcda Лор") || text.equalsIgnoreCase("Лор")) {
                         StringBuilder ul = (StringBuilder) this.lore.get(sk);
                         this.sendMsg(chatId, ul != null && ul.length() != 0 ? "\ud83d\udcda *Сохранённый лор:*\n\n" + ul : "\ud83d\udcda Лор пуст.", (InlineKeyboardMarkup) null, threadId);
-                    } else if (text.equals("\ud83d\udcdd Пояснить")) {
+                    } else if (text.equals("\ud83d\udcdd Пояснить") || text.equalsIgnoreCase("Пояснить")) {
                         this.pendingAddLore.put(sk, true);
                         this.sendMsg(chatId, "\ud83d\udcdd Напиши пояснение:\nИмя/Место — описание", (InlineKeyboardMarkup) null, threadId);
-                    } else if (text.equals("\ud83d\udd04 Сброс")) {
+                    } else if (text.equals("\ud83d\udd04 Сброс") || text.equalsIgnoreCase("Сброс")) {
                         this.doReset(sk, chatId, threadId);
-                    } else if (text.equals("\ud83d\udcdd Экспорт .txt")) {
+                    } else if (text.equals("\ud83d\udcdd Экспорт .txt") || text.equalsIgnoreCase("Экспорт .txt")) {
                         this.handleExportTxt(sk, userId, chatId, threadId);
-                    } else if (text.equals("\ud83d\udcdd Экспорт .docx")) {
+                    } else if (text.equals("\ud83d\udcdd Экспорт .docx") || text.equalsIgnoreCase("Экспорт .docx")) {
                         this.handleExportDocx(sk, userId, chatId, threadId);
                     } else if (this.pendingAddLore.containsKey(sk)) {
                         this.pendingAddLore.remove(sk);
@@ -153,7 +162,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                         JSONArray history = (JSONArray)this.sessions.computeIfAbsent(sk, (id) -> new JSONArray());
                         String intro = this.generateCustomIntro(text, chatId, threadId);
                         if (intro == null) {
-                            this.sendMsg(chatId, "⚠️ Нет ответа от ИИ. Попробуй ещё раз.", this.mainKb(), threadId);
+                            this.sendMsg(chatId, "⚠️ Нет ответа от ИИ. Попробуй ещё раз.", (InlineKeyboardMarkup) null, threadId);
                         } else {
                             history.put((new JSONObject()).put("role", "assistant").put("content", intro));
                             this.log(userId, sk, "bot", intro, (String)null);
@@ -187,11 +196,12 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                         switch (text) {
                             case "/start":
                                 if (isGroup && threadId == null) {
+                                    mainChats.add(chatId);
                                     this.handleNewTopic(userId, chatId, (Integer)null, "random");
                                 } else {
                                     this.sessions.remove(sk);
                                     this.lore.remove(sk);
-                                    this.sendMsg(chatId, "⚔️ *Добро пожаловать в RPG-бот!*\n\nЗдесь ты — главный герой интерактивной истории.\nПиши свои действия, и история будет развиваться.", this.mainKb(), threadId);
+                                    this.sendWelcome(chatId, threadId);
                                 }
                                 break;
                             case "/new":
@@ -205,7 +215,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                                 }
                                 break;
                             case "/help":
-                                this.sendMsg(chatId, this.helpText(), this.mainKb(), threadId);
+                                this.sendMsg(chatId, this.helpText(), (InlineKeyboardMarkup) null, threadId);
                                 break;
                             case "/reset":
                                 this.doReset(sk, chatId, threadId);
@@ -219,7 +229,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                                 break;
                             default:
                                 if (isGroup && threadId == null) {
-                                    this.sendMsg(chatId, "Напиши /new чтобы начать новую историю в отдельном топике.", this.mainKb(), (Integer)null);
+                                    this.sendMsg(chatId, "Напиши /new чтобы начать новую историю в отдельном топике.", (InlineKeyboardMarkup) null, (Integer)null);
                                     return;
                                 }
 
@@ -235,7 +245,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                                     JSONArray history = (JSONArray)this.sessions.computeIfAbsent(sk, (id) -> new JSONArray());
                                     String intro = this.generateCustomIntro(idea, chatId, threadId);
                                     if (intro == null) {
-                                        this.sendMsg(chatId, "⚠️ Нет ответа от ИИ.", this.mainKb(), threadId);
+                                        this.sendMsg(chatId, "⚠️ Нет ответа от ИИ.", (InlineKeyboardMarkup) null, threadId);
                                         return;
                                     }
 
@@ -245,11 +255,14 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                                 }
 
                                 JSONArray history = (JSONArray)this.sessions.computeIfAbsent(sk, (id) -> new JSONArray());
+                                if (history.length() == 0) {
+                                    return;
+                                }
                                 history.put((new JSONObject()).put("role", "user").put("content", text));
                                 this.log(userId, sk, "user", text, (String)null);
                                 String[] res = this.askAIWithModel(history, sk, chatId, threadId);
                                 String reply = res != null ? res[0] : null;
-                                String usedModel = res != null ? res[1] : "openrouter/free";
+                                String usedModel = res != null ? res[1] : MODEL;
                                 if (reply != null && reply.startsWith("ASK_LORE:")) {
                                     String entity = reply.substring(9).trim();
                                     if (entity.length() < 3) {
@@ -277,7 +290,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
 
                                 history.put((new JSONObject()).put("role", "assistant").put("content", reply));
                                 this.log(userId, sk, "bot", reply, usedModel);
-                                this.sendMsg(chatId, reply + "\n\n_\ud83e\udd16 " + usedModel + "_", this.mainKb(), threadId);
+                                this.sendMsg(chatId, reply + "\n\n_\ud83e\udd16 " + usedModel + "_", (InlineKeyboardMarkup) null, threadId);
                         }
 
                     }
@@ -322,7 +335,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                 this.handleNewTopic(userId, chatId, threadId, "custom");
                 break;
             case "help":
-                this.sendMsg(chatId, this.helpText(), this.mainKb(), threadId);
+                this.sendMsg(chatId, this.helpText(), (InlineKeyboardMarkup) null, threadId);
                 break;
             case "lore":
                 StringBuilder ul = (StringBuilder) this.lore.get(sk);
@@ -356,7 +369,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                     retryHistory.put((new JSONObject()).put("role", "assistant").put("content", reply));
                     this.log(userId, sk, "bot", reply, res[1]);
                 } else {
-                    this.sendMsg(chatId, "История пуста. Начни новую.", this.mainKb(), threadId);
+                    this.sendMsg(chatId, "История пуста. Начни новую.", (InlineKeyboardMarkup) null, threadId);
                 }
                 break;
             case "invent":
@@ -381,7 +394,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
         this.pendingLore.remove(sk);
         this.pendingCustom.remove(sk);
         this.pendingAddLore.remove(sk);
-        this.sendMsg(chatId, "\ud83d\udd04 История и лор сброшены.\n\n⚔️ *Добро пожаловать в RPG-бот!*\n\nПиши свои действия, и история будет развиваться.", this.mainKb(), threadId);
+        this.sendWelcome(chatId, threadId);
     }
 
     private void handleNewTopic(long userId, String chatId, Integer currentThreadId, String mode) {
@@ -394,6 +407,12 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                 int newThreadId = topic.getMessageThreadId();
                 String newSk = this.sKey(userId, chatId, true, newThreadId);
                 this.pendingCustom.put(newSk, true);
+                // Убираем reply-клавиатуру из основного чата
+                try {
+                    SendMessage rm = new SendMessage(chatId, "\u200b");
+                    rm.setReplyMarkup(new ReplyKeyboardRemove(true));
+                    this.telegramClient.execute(rm);
+                } catch (Exception ignored) {}
                 this.sendMsg(chatId, "✏️ Напиши свою идею для истории:", (InlineKeyboardMarkup) null, newThreadId);
             } else {
                 // random — сначала создаём топик, потом стримим историю в него
@@ -402,10 +421,16 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                 );
                 int newThreadId = topic.getMessageThreadId();
                 String newSk = this.sKey(userId, chatId, true, newThreadId);
+                // Убираем reply-клавиатуру из основного чата
+                try {
+                    SendMessage rm = new SendMessage(chatId, "\u200b");
+                    rm.setReplyMarkup(new ReplyKeyboardRemove(true));
+                    this.telegramClient.execute(rm);
+                } catch (Exception ignored) {}
                 String intro = this.generateIntro(chatId, newThreadId);
                 if (intro == null) {
                     intro = "Ты стоишь на перекрёстке дорог. Вокруг тихо, лишь ветер шелестит листьями. Впереди три пути: тёмный лес, горный перевал и заброшенный замок вдали. Твоё приключение только начинается.";
-                    this.sendMsg(chatId, "⚔️ " + intro, this.mainKb(), newThreadId);
+                    this.sendMsg(chatId, "⚔️ " + intro, (InlineKeyboardMarkup) null, newThreadId);
                 }
                 String topicName = this.generateTopicName(intro);
                 if (topicName != null) {
@@ -441,11 +466,11 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
         JSONArray history = (JSONArray)this.sessions.computeIfAbsent(sk, (id) -> new JSONArray());
         String intro = this.generateIntro(chatId, threadId);
         if (intro == null) {
-            this.sendMsg(chatId, "⚠️ Нет ответа от ИИ. Попробуй ещё раз.", this.mainKb(), threadId);
+            this.sendMsg(chatId, "⚠️ Нет ответа от ИИ. Попробуй ещё раз.", (InlineKeyboardMarkup) null, threadId);
         } else {
             history.put((new JSONObject()).put("role", "assistant").put("content", intro));
             this.log(userId, sk, "bot", intro, (String)null);
-            this.sendMsg(chatId, "⚔️ " + intro, this.mainKb(), threadId);
+            this.sendMsg(chatId, "⚔️ " + intro, (InlineKeyboardMarkup) null, threadId);
         }
     }
 
@@ -617,12 +642,12 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                                 }
                             }
 
-                            this.sendMsg(chatId, "✅ История импортирована (" + history.length() + " сообщений). Продолжай!", this.mainKb(), threadId);
+                            this.sendMsg(chatId, "✅ История импортирована (" + history.length() + " сообщений). Продолжай!", (InlineKeyboardMarkup) null, threadId);
 
                             for(int i = history.length() - 1; i >= 0; --i) {
                                 JSONObject msg = history.getJSONObject(i);
                                 if (msg.getString("role").equals("assistant")) {
-                                    this.sendMsg(chatId, "\ud83d\udcd6 Последнее событие:\n\n" + msg.getString("content"), this.mainKb(), threadId);
+                                    this.sendMsg(chatId, "\ud83d\udcd6 Последнее событие:\n\n" + msg.getString("content"), (InlineKeyboardMarkup) null, threadId);
                                     return;
                                 }
                             }
@@ -682,19 +707,6 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
         return InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(List.of(InlineKeyboardButton.builder().text("\ud83d\udcc4 TXT").callbackData("export_txt").build(), InlineKeyboardButton.builder().text("\ud83d\udcdd DOCX").callbackData("export_docx").build()))).build();
     }
 
-    private ReplyKeyboardMarkup mainKb() {
-        KeyboardRow row1 = new KeyboardRow();
-        row1.add(new KeyboardButton("\ud83d\udcda Лор"));
-        row1.add(new KeyboardButton("\ud83d\udcdd Пояснить"));
-        row1.add(new KeyboardButton("\ud83d\udd04 Сброс"));
-        KeyboardRow row2 = new KeyboardRow();
-        row2.add(new KeyboardButton("\ud83d\udcdd Экспорт .txt"));
-        row2.add(new KeyboardButton("\ud83d\udcdd Экспорт .docx"));
-        return ReplyKeyboardMarkup.builder()
-                .keyboardRow(row1).keyboardRow(row2)
-                .resizeKeyboard(true).build();
-    }
-
     private InlineKeyboardMarkup inventKb() {
         return InlineKeyboardMarkup.builder().keyboardRow(new InlineKeyboardRow(List.of(InlineKeyboardButton.builder().text("\ud83c\udfb2 Придумай сам").callbackData("invent").build()))).build();
     }
@@ -704,7 +716,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
     }
 
     private String helpText() {
-        return "\ud83d\udcd6 *Команды:*\n\n⚔️ /random — случайная история\n✏️ /custom _идея_ — история по твоей идее\n\ud83d\udcda /lore — показать лор\n\ud83d\udce4 /export — экспорт в .docx\n\ud83d\udce5 Отправь .txt/.md/.pdf/.docx — импорт\n\ud83d\udd04 /reset — сбросить историю и лор\n\n\ud83d\udca1 В форуме каждый топик = отдельная история!";
+        return "\ud83d\udcd6 *Команды:*\n\n⚔️ Случайная история — новая случайная история\n✏️ Своя идея — история по твоей идее\n\ud83d\udcda Лор — показать лор\n\ud83d\udcdd Экспорт .txt / .docx — экспорт истории\n\ud83d\udce5 Отправь .txt/.md/.pdf/.docx — импорт\n\n\ud83d\udca1 В форуме каждый топик = отдельная история!";
     }
 
     private String inventLore(String entity, String sk) {
@@ -812,7 +824,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
 
     private String[] callApiStreaming(JSONArray messages, String chatId, Integer threadId) {
         JSONObject body = new JSONObject();
-        body.put("model", "openrouter/free");
+        body.put("model", MODEL);
         body.put("messages", messages);
         body.put("stream", true);
         Request request = new Request.Builder()
@@ -822,9 +834,10 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                 .post(RequestBody.create(body.toString(), MediaType.get("application/json")))
                 .build();
         StringBuilder fullText = new StringBuilder();
-        String usedModel = "openrouter/free";
+        String usedModel = MODEL;
         int draftId = (int)(System.currentTimeMillis() % 2147483647L);
         long lastUpdate = 0L;
+        boolean isAskLore = false;
         try {
             try (Response response = httpClient.newCall(request).execute()) {
                 if (response.body() == null) return null;
@@ -835,7 +848,9 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                     String data = line.substring(6).trim();
                     if (data.equals("[DONE]")) {
                         if (fullText.length() == 0) return null;
-                        sendFinalStreamed(chatId, threadId, fullText.toString());
+                        String cleaned = cleanAskLore(fullText.toString());
+                        if (cleaned == null) return new String[]{fullText.toString(), usedModel};
+                        sendFinalStreamed(chatId, threadId, cleaned, usedModel);
                         return new String[]{fullText.toString(), usedModel};
                     }
                     try {
@@ -848,10 +863,12 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                         String token = delta.optString("content", "");
                         if (token.isEmpty()) continue;
                         fullText.append(token);
-                        if (fullText.length() < 10) continue;
-                        if (fullText.toString().startsWith("ASK_LORE:")) continue;
+                        if (fullText.length() >= 10 && fullText.toString().trim().startsWith("ASK_LORE:")) {
+                            isAskLore = true;
+                        }
+                        if (isAskLore) continue;
                         long now = System.currentTimeMillis();
-                        if (now - lastUpdate > 500L) {
+                        if (lastUpdate == 0L || now - lastUpdate > 600L) {
                             lastUpdate = now;
                             try {
                                 SendMessageDraft draft = SendMessageDraft.builder()
@@ -861,12 +878,16 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                                         .text(fullText.toString())
                                         .build();
                                 this.telegramClient.execute(draft);
-                            } catch (Exception ignored) {}
+                            } catch (Exception e) {
+                                // SendMessageDraft не поддерживается — просто пропускаем промежуточные
+                            }
                         }
                     } catch (Exception ignored) {}
                 }
                 if (fullText.length() == 0) return null;
-                sendFinalStreamed(chatId, threadId, fullText.toString());
+                String cleaned = cleanAskLore(fullText.toString());
+                if (cleaned == null) return new String[]{fullText.toString(), usedModel};
+                sendFinalStreamed(chatId, threadId, cleaned, usedModel);
                 return new String[]{fullText.toString(), usedModel};
             }
         } catch (IOException e) {
@@ -875,9 +896,52 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
         }
     }
 
-    private void sendFinalStreamed(String chatId, Integer threadId, String text) {
+    // Возвращает null если текст — чистый ASK_LORE, иначе убирает строки с ASK_LORE из текста
+    private String cleanAskLore(String text) {
+        String trimmed = text.trim();
+        if (trimmed.startsWith("ASK_LORE:") && !trimmed.contains("\n")) return null;
+        // убираем все строки содержащие ASK_LORE:
+        String cleaned = trimmed.replaceAll("(?m)^.*ASK_LORE:.*$", "").replaceAll("\n{3,}", "\n\n").trim();
+        return cleaned.isEmpty() ? null : cleaned;
+    }
+
+    private void sendWelcome(String chatId, Integer threadId) {
+        this.sendMsg(chatId, "⚔️ *Добро пожаловать в RPG-бот!*\n\nЗдесь ты — главный герой интерактивной истории.\nПиши свои действия, и история будет развиваться.", this.welcomeKb(), threadId);
+    }
+
+    private InlineKeyboardMarkup welcomeKb() {
+        return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(List.of(
+                        InlineKeyboardButton.builder().text("⚔️ Случайная история").callbackData("random").build(),
+                        InlineKeyboardButton.builder().text("✏️ Своя идея").callbackData("custom").build()
+                ))).build();
+    }
+
+    private InlineKeyboardMarkup historyKb() {
+        return InlineKeyboardMarkup.builder()
+                .keyboardRow(new InlineKeyboardRow(List.of(
+                        InlineKeyboardButton.builder().text("\ud83d\udcda Лор").callbackData("lore").build(),
+                        InlineKeyboardButton.builder().text("\ud83d\udcdd TXT").callbackData("export_txt").build(),
+                        InlineKeyboardButton.builder().text("\ud83d\udcdd DOCX").callbackData("export_docx").build()
+                ))).build();
+    }
+
+    private void sendFinalStreamed(String chatId, Integer threadId, String text, String model) {
+        String display = text + "\n\n_\ud83e\udd16 " + model + "_";
         try {
-            SendMessage msg = new SendMessage(chatId, text);
+            int draftId = (int)(System.currentTimeMillis() % 2147483647L);
+            SendMessageDraft draft = SendMessageDraft.builder()
+                    .chatId(Long.parseLong(chatId))
+                    .draftId(draftId)
+                    .messageThreadId(threadId)
+                    .text(display)
+                    .build();
+            this.telegramClient.execute(draft);
+        } catch (Exception ignored) {}
+        // Отдельное сообщение с кнопками
+        try {
+            SendMessage msg = new SendMessage(chatId, "\u200b");
+            msg.setReplyMarkup(historyKb());
             if (threadId != null) msg.setMessageThreadId(threadId);
             this.telegramClient.execute(msg);
         } catch (Exception ignored) {}
@@ -886,7 +950,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
 
     private String[] callApiWithModel(JSONArray messages) {
         JSONObject body = new JSONObject();
-        body.put("model", "openrouter/free");
+        body.put("model", MODEL);
         body.put("messages", messages);
         Request request = (new Request.Builder()).url("https://openrouter.ai/api/v1/chat/completions").header("Content-Type", "application/json").header("Authorization", "Bearer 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").post(RequestBody.create(body.toString(), MediaType.get("application/json"))).build();
 
@@ -906,7 +970,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
                     return null;
                 } else {
                     String content = json.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content");
-                    return new String[]{content, json.optString("model", "openrouter/free")};
+                    return new String[]{content, json.optString("model", MODEL)};
                 }
             }
         } catch (IOException e) {
@@ -924,18 +988,6 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
         this.sendMsg(chatId, text, kb, threadId, true);
     }
 
-    private void sendMsg(String chatId, String text, ReplyKeyboardMarkup kb, Integer threadId) {
-        try {
-            SendMessage msg = new SendMessage(chatId, text);
-            msg.setParseMode("Markdown");
-            if (kb != null) msg.setReplyMarkup(kb);
-            if (threadId != null) msg.setMessageThreadId(threadId);
-            this.telegramClient.execute(msg);
-        } catch (TelegramApiException e) {
-            e.printStackTrace();
-        }
-    }
-
     private void sendMsg(String chatId, String text, InlineKeyboardMarkup kb, Integer threadId, boolean markdown) {
         try {
             SendMessage msg = new SendMessage(chatId, text);
@@ -944,7 +996,7 @@ public class RPGbot implements LongPollingSingleThreadUpdateConsumer {
             if (threadId != null) msg.setMessageThreadId(threadId);
             this.telegramClient.execute(msg);
         } catch (TelegramApiException e) {
-            e.printStackTrace();
+            // игнорируем ошибки типа "message thread not found"
         }
     }
 
